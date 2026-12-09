@@ -1,0 +1,19 @@
+[
+  {
+    "id": "barotrauma",
+    "appId": 602960,
+    "name": "Barotrauma",
+    "isBuiltin": true,
+    "installStrategy": "extract_folder",
+    "modSubpath": "LocalMods",
+    "namingTemplate": "{sanitized_title}_{id}",
+    "installMode": "copy",
+    "extractArchives": true,
+    "extractGma": false,
+    "generateParadoxMod": false,
+    "exeNames": ["Barotrauma.exe"],
+    "fileExtensions": [],
+    "notes": "Installs Barotrauma mod packages under LocalMods/.",
+    "updatedAt": 0
+  }
+]
