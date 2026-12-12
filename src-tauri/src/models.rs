@@ -571,6 +571,17 @@ pub struct ModUpdateCheckResult {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct ScanInstalledModsResult {
+    pub scanned_games: usize,
+    pub discovered_count: usize,
+    pub imported_count: usize,
+    pub already_tracked_count: usize,
+    pub imported_mods: Vec<InstalledMod>,
+    pub warnings: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ModlistEntry {
     pub published_file_id: String,
     pub title: String,

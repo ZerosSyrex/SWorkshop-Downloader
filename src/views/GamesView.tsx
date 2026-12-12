@@ -42,6 +42,7 @@ export function GamesView({
   onClearFocusAppId,
   onSaveMapping,
   onDeleteMapping,
+  onScanExistingMods,
   onInstallStagedForApp,
   onNotify,
 }: GamesViewProps) {
@@ -51,6 +52,7 @@ export function GamesView({
   const [scanRoot, setScanRoot] = useState('');
   const [scanDepth, setScanDepth] = useState(4);
   const [scanning, setScanning] = useState(false);
+  const [scanningAppId, setScanningAppId] = useState<number | null>(null);
   const [scanResults, setScanResults] = useState<ScanCandidate[] | null>(null);
   const [candidateProfileOverrides, setCandidateProfileOverrides] = useState<Record<number, string>>({});
 
@@ -148,6 +150,17 @@ export function GamesView({
         updatedAt: Math.floor(Date.now() / 1000),
       });
       onNotify('success', formatTemplate(t.games.saveMappingSuccess, { appId: resolvedAppId }));
+      try {
+        const scanRes = await onScanExistingMods(resolvedAppId);
+        if (scanRes.importedCount > 0) {
+          onNotify(
+            'success',
+            formatTemplate(t.games.saveMappingImportedHint, { count: scanRes.importedCount }),
+          );
+        }
+      } catch {
+        // Non-fatal if mod folder does not exist yet
+      }
       if (stagedUnmappedSet.has(resolvedAppId)) {
         await onInstallStagedForApp(resolvedAppId);
       }
@@ -183,6 +196,17 @@ export function GamesView({
       });
       onNotify('success', formatTemplate(t.games.saveMappingSuccess, { appId: appIdNum }));
       setManualOpen(false);
+      try {
+        const scanRes = await onScanExistingMods(appIdNum);
+        if (scanRes.importedCount > 0) {
+          onNotify(
+            'success',
+            formatTemplate(t.games.saveMappingImportedHint, { count: scanRes.importedCount }),
+          );
+        }
+      } catch {
+        // Non-fatal if mod folder does not exist yet
+      }
       if (stagedUnmappedSet.has(appIdNum)) {
         await onInstallStagedForApp(appIdNum);
       }
@@ -205,6 +229,37 @@ export function GamesView({
       }
     } catch (err) {
       onNotify('error', t.toasts.errorPrefix, formatErrorMessage(err));
+    }
+  };
+
+  const handleScanMappedMods = async (appId: number) => {
+    if (scanningAppId !== null) return;
+    setScanningAppId(appId);
+    try {
+      const res = await onScanExistingMods(appId);
+      const warnDetail = res.warnings.length > 0 ? res.warnings.slice(0, 3).join(' · ') : undefined;
+      if (res.importedCount > 0) {
+        onNotify(
+          'success',
+          formatTemplate(t.library.scanImportedToast, {
+            imported: res.importedCount,
+            tracked: res.alreadyTrackedCount,
+          }),
+          warnDetail,
+        );
+      } else if (res.alreadyTrackedCount > 0) {
+        onNotify(
+          'info',
+          formatTemplate(t.library.scanUpToDateToast, { tracked: res.alreadyTrackedCount }),
+          warnDetail,
+        );
+      } else {
+        onNotify('info', t.library.scanEmptyDirToast, warnDetail);
+      }
+    } catch (err) {
+      onNotify('error', t.toasts.errorPrefix, formatErrorMessage(err));
+    } finally {
+      setScanningAppId(null);
     }
   };
 
@@ -559,6 +614,19 @@ export function GamesView({
                                 {formatTemplate(t.games.installStagedBtn, { appId: mapping.appId })}
                               </button>
                             )}
+                            <button
+                              type="button"
+                              className="btn btn-xs"
+                              disabled={scanningAppId !== null}
+                              onClick={() => void handleScanMappedMods(mapping.appId)}
+                            >
+                              {scanningAppId === mapping.appId ? (
+                                <Loader2 size={11.5} className="spin" />
+                              ) : (
+                                <FolderSearch size={11.5} />
+                              )}
+                              <span>{t.games.scanExistingModsBtn}</span>
+                            </button>
                             <button
                               type="button"
                               className="btn btn-xs btn-icon btn-ghost"

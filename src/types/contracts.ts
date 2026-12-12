@@ -223,6 +223,15 @@ export interface ModUpdateCheckResult {
   updatesAvailable: InstalledMod[];
 }
 
+export interface ScanInstalledModsResult {
+  scannedGames: number;
+  discoveredCount: number;
+  importedCount: number;
+  alreadyTrackedCount: number;
+  importedMods: InstalledMod[];
+  warnings: string[];
+}
+
 export interface ModlistEntry {
   publishedFileId: string;
   title: string;
@@ -354,6 +363,8 @@ export interface LibraryViewProps {
   profiles: GameProfile[];
   appMappings: AppMapping[];
   onRefreshMods: (appId?: number | null) => Promise<void>;
+  onScanInstalledMods: (appId?: number | null) => Promise<ScanInstalledModsResult>;
+  onOpenGamesTab: () => void;
   onToggleModEnabled: (modId: string, enabled: boolean) => Promise<void>;
   onUninstallMod: (modId: string) => Promise<void>;
   onCheckUpdates: (appId?: number | null) => Promise<ModUpdateCheckResult[]>;
@@ -372,6 +383,7 @@ export interface GamesViewProps {
   onClearFocusAppId: () => void;
   onSaveMapping: (mapping: AppMapping) => Promise<void>;
   onDeleteMapping: (appId: number) => Promise<void>;
+  onScanExistingMods: (appId: number) => Promise<ScanInstalledModsResult>;
   onOpenProfileEditor: (profile: GameProfile | null) => void;
   onDeleteProfile: (profileId: string) => Promise<void>;
   onExportPresets: () => Promise<string>;

@@ -173,6 +173,7 @@ fn try_run() -> Result<(), Box<dyn std::error::Error>> {
             commands::ensure_steamcmd_installed,
             commands::get_steamcmd_status,
             commands::list_installed_mods,
+            commands::scan_installed_mods,
             commands::toggle_mod_enabled,
             commands::uninstall_mod,
             commands::check_mod_updates,

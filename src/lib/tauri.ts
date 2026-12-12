@@ -20,6 +20,7 @@ import type {
   QueueUpdatedEvent,
   ResolvedWorkshopBatch,
   ScanCandidate,
+  ScanInstalledModsResult,
   SteamAuthPromptEvent,
   SteamCmdLogEvent,
   SteamCmdStatus,
@@ -144,6 +145,10 @@ export function getSteamcmdStatus(): Promise<SteamCmdStatus> {
 
 export function listInstalledMods(appId: number | null = null): Promise<InstalledMod[]> {
   return safeInvoke<InstalledMod[]>('list_installed_mods', { appId }, []);
+}
+
+export function scanInstalledMods(appId: number | null = null): Promise<ScanInstalledModsResult> {
+  return safeInvoke<ScanInstalledModsResult>('scan_installed_mods', { appId });
 }
 
 export function toggleModEnabled(modId: string, enabled: boolean): Promise<InstalledMod> {

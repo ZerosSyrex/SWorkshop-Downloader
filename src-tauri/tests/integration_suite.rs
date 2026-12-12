@@ -1765,3 +1765,300 @@ async fn live_steamcmd_bootstrap_completes_without_hang() {
     assert!(status2.bootstrapped);
     assert!(second_start.elapsed().as_secs() < 2);
 }
+
+#[test]
+fn scan_existing_mods_discovers_barotrauma_paradox_rimworld_vpk_and_deduplicates() {
+    let tmp = tempdir().unwrap();
+    let (_paths, db) = setup_test_env(tmp.path());
+
+    // 1. Barotrauma LocalMods with pre-existing mods from another downloader
+    let baro_root = tmp.path().join("Barotrauma");
+    let baro_mods = baro_root.join("LocalMods");
+    fs::create_dir_all(&baro_mods).unwrap();
+
+    // (a) Barotrauma mod with filelist.xml containing steamworkshopid & name
+    let neuro_dir = baro_mods.join("Neurotrauma");
+    fs::create_dir_all(&neuro_dir).unwrap();
+    fs::write(
+        neuro_dir.join("filelist.xml"),
+        r#"<?xml version="1.0" encoding="utf-8"?>
+<contentpackage name="Neurotrauma" modversion="1.0.5" steamworkshopid="2776270649">
+  <Item file="%ModDir%/items.xml" />
+</contentpackage>"#,
+    )
+    .unwrap();
+    fs::write(neuro_dir.join("items.xml"), b"<Items />").unwrap();
+
+    // (b) Pure numeric folder installed by SteamCMD / another downloader (to be enriched by remote metadata)
+    let numeric_dir = baro_mods.join("3123456789");
+    fs::create_dir_all(&numeric_dir).unwrap();
+    fs::write(numeric_dir.join("data.bin"), vec![42u8; 256]).unwrap();
+
+    // (c) Disabled folder with name + ID
+    let disabled_dir = baro_mods.join("BaroTraumatic_2518816103.disabled");
+    fs::create_dir_all(&disabled_dir).unwrap();
+    fs::write(disabled_dir.join("mod.xml"), b"<mod />").unwrap();
+
+    // (d) Pure local custom mod with NO Workshop ID anywhere
+    let custom_dir = baro_mods.join("MyCustomSubmarine");
+    fs::create_dir_all(&custom_dir).unwrap();
+    fs::write(custom_dir.join("sub.sub"), vec![7u8; 128]).unwrap();
+
+    // (e) Non-mod junk file + hidden dir that MUST be ignored
+    fs::write(baro_mods.join("readme.txt"), b"notes").unwrap();
+    fs::create_dir_all(baro_mods.join(".hidden")).unwrap();
+
+    db.save_app_mapping(&AppMapping {
+        app_id: 602960,
+        game_root: baro_root.to_string_lossy().into_owned(),
+        mod_dir: baro_mods.to_string_lossy().into_owned(),
+        profile_id: "barotrauma".into(),
+        detected_by: "manual".into(),
+        updated_at: now_unix_secs(),
+    })
+    .unwrap();
+
+    // Discover + commit with simulated Steam Workshop enrichment for 3123456789
+    let report = installer::discover_untracked_disk_mods(&db, Some(602960)).unwrap();
+    assert_eq!(report.scanned_games, 1);
+    assert_eq!(report.discovered_count, 4);
+    assert_eq!(report.already_tracked_count, 0);
+    assert_eq!(report.pending_imports.len(), 4);
+
+    let future_remote_ts = now_unix_secs() + 86_400;
+    let remote_mock = vec![WorkshopItemDetails {
+        published_file_id: "3123456789".into(),
+        app_id: 602960,
+        title: "Enhanced Husks".into(),
+        author: "SteamAuthor".into(),
+        description: String::new(),
+        preview_url: "https://steamuserimages.example/husk.jpg".into(),
+        file_url: None,
+        file_size: 256,
+        time_updated: future_remote_ts,
+        subscriptions: 1000,
+        tags: vec![],
+        children: vec!["2776270649".into()],
+        is_collection: false,
+    }];
+
+    let res = installer::commit_discovered_mods(&db, report, &remote_mock).unwrap();
+    assert_eq!(res.imported_count, 4);
+    assert_eq!(res.already_tracked_count, 0);
+
+    let installed = db.list_installed_mods(Some(602960)).unwrap();
+    assert_eq!(installed.len(), 4);
+
+    let neuro = installed
+        .iter()
+        .find(|m| m.published_file_id == "2776270649")
+        .expect("Neurotrauma imported via filelist.xml");
+    assert_eq!(neuro.title, "Neurotrauma");
+    assert!(neuro.enabled);
+    assert!(neuro.size_bytes > 0);
+
+    let husk = installed
+        .iter()
+        .find(|m| m.published_file_id == "3123456789")
+        .expect("Numeric folder imported & enriched");
+    assert_eq!(husk.title, "Enhanced Husks");
+    assert_eq!(husk.author, "SteamAuthor");
+    assert_eq!(husk.preview_url, "https://steamuserimages.example/husk.jpg");
+    assert!(husk.update_available);
+    assert_eq!(husk.dependencies, vec!["2776270649".to_string()]);
+
+    let barotraum = installed
+        .iter()
+        .find(|m| m.published_file_id == "2518816103")
+        .expect("Disabled folder imported");
+    assert_eq!(barotraum.title, "BaroTraumatic");
+    assert!(!barotraum.enabled);
+
+    // Enabling the previously disabled mod must rename it cleanly on disk
+    let reenabled = installer::toggle_mod_enabled(&db, &barotraum.id, true).unwrap();
+    assert!(reenabled.enabled);
+    assert!(baro_mods.join("BaroTraumatic_2518816103").is_dir());
+
+    let custom = installed
+        .iter()
+        .find(|m| m.published_file_id.starts_with("local:"))
+        .expect("Local custom mod imported with synthetic local: ID");
+    assert_eq!(custom.title, "MyCustomSubmarine");
+    assert!(!custom.update_available);
+
+    // Export modlist must exclude synthetic local: mods
+    let exported = installer::export_modlist_json(&db, 602960).unwrap();
+    let parsed = installer::parse_modlist_json(&exported).unwrap();
+    assert_eq!(parsed.mods.len(), 3);
+    assert!(parsed
+        .mods
+        .iter()
+        .all(|e| !e.published_file_id.starts_with("local:")));
+
+    // Re-scanning after toggling must be 100% idempotent (0 new imports, 4 already tracked)
+    installer::toggle_mod_enabled(&db, &neuro.id, false).unwrap();
+    let rescan = installer::scan_and_import_existing_mods_offline(&db, Some(602960)).unwrap();
+    assert_eq!(rescan.discovered_count, 4);
+    assert_eq!(rescan.imported_count, 0);
+    assert_eq!(rescan.already_tracked_count, 4);
+
+    // Duplicate folder sharing an already-tracked Workshop ID must be skipped with a warning
+    let dup_dir = baro_mods.join("Neurotrauma_Duplicate_2776270649");
+    fs::create_dir_all(&dup_dir).unwrap();
+    let dup_scan = installer::scan_and_import_existing_mods_offline(&db, Some(602960)).unwrap();
+    assert_eq!(dup_scan.imported_count, 0);
+    assert_eq!(dup_scan.already_tracked_count, 5);
+    assert!(dup_scan
+        .warnings
+        .iter()
+        .any(|w| w.contains("2776270649")));
+
+    // 2. Paradox descriptor pairing (.mod & .mod.disabled) + RimWorld + VPK
+    let pdx_profile = GameProfile {
+        id: "hoi4_test".into(),
+        app_id: 394360,
+        name: "HOI4".into(),
+        is_builtin: false,
+        install_strategy: InstallStrategy::ParadoxMod,
+        mod_subpath: "mod".into(),
+        naming_template: "{sanitized_title}_{id}".into(),
+        install_mode: InstallMode::Copy,
+        extract_archives: true,
+        extract_gma: false,
+        generate_paradox_mod: true,
+        exe_names: vec!["hoi4.exe".into()],
+        file_extensions: vec![],
+        notes: String::new(),
+        updated_at: now_unix_secs(),
+    };
+    db.upsert_game_profile(&pdx_profile).unwrap();
+
+    let pdx_mod_dir = tmp.path().join("HOI4_mods");
+    fs::create_dir_all(pdx_mod_dir.join("kaiserreich")).unwrap();
+    fs::write(
+        pdx_mod_dir.join("kaiserreich.mod.disabled"),
+        "name=\"Kaiserreich\"\npath=\"mod/kaiserreich\"\nremote_file_id=\"1521695605\"\n",
+    )
+    .unwrap();
+    db.save_app_mapping(&AppMapping {
+        app_id: 394360,
+        game_root: pdx_mod_dir.to_string_lossy().into_owned(),
+        mod_dir: pdx_mod_dir.to_string_lossy().into_owned(),
+        profile_id: "hoi4_test".into(),
+        detected_by: "manual".into(),
+        updated_at: now_unix_secs(),
+    })
+    .unwrap();
+
+    let pdx_scan = installer::scan_and_import_existing_mods_offline(&db, Some(394360)).unwrap();
+    assert_eq!(pdx_scan.discovered_count, 1);
+    assert_eq!(pdx_scan.imported_count, 1);
+    let kr = &pdx_scan.imported_mods[0];
+    assert_eq!(kr.published_file_id, "1521695605");
+    assert_eq!(kr.title, "Kaiserreich");
+    assert!(!kr.enabled);
+    assert!(kr
+        .descriptor_path
+        .as_deref()
+        .unwrap_or("")
+        .ends_with("kaiserreich.mod.disabled"));
+
+    // 3. RimWorld About/PublishedFileId.txt + About/About.xml
+    let rw_profile = GameProfile {
+        id: "rimworld_test".into(),
+        app_id: 294100,
+        name: "RimWorld".into(),
+        is_builtin: false,
+        install_strategy: InstallStrategy::ExtractFolder,
+        mod_subpath: "Mods".into(),
+        naming_template: "{sanitized_title}_{id}".into(),
+        install_mode: InstallMode::Copy,
+        extract_archives: true,
+        extract_gma: false,
+        generate_paradox_mod: false,
+        exe_names: vec!["RimWorldWin64.exe".into()],
+        file_extensions: vec![],
+        notes: String::new(),
+        updated_at: now_unix_secs(),
+    };
+    db.upsert_game_profile(&rw_profile).unwrap();
+
+    let rw_mods = tmp.path().join("RimWorld_Mods");
+    fs::create_dir_all(rw_mods.join("HarmonyMod").join("About")).unwrap();
+    fs::write(
+        rw_mods.join("HarmonyMod").join("About").join("PublishedFileId.txt"),
+        "2009463077\n",
+    )
+    .unwrap();
+    fs::write(
+        rw_mods.join("HarmonyMod").join("About").join("About.xml"),
+        "<ModMetaData><name>Harmony</name><author>Andreas Pardeike</author></ModMetaData>",
+    )
+    .unwrap();
+    db.save_app_mapping(&AppMapping {
+        app_id: 294100,
+        game_root: rw_mods.to_string_lossy().into_owned(),
+        mod_dir: rw_mods.to_string_lossy().into_owned(),
+        profile_id: "rimworld_test".into(),
+        detected_by: "manual".into(),
+        updated_at: now_unix_secs(),
+    })
+    .unwrap();
+
+    let rw_scan = installer::scan_and_import_existing_mods_offline(&db, Some(294100)).unwrap();
+    assert_eq!(rw_scan.imported_count, 1);
+    assert_eq!(rw_scan.imported_mods[0].published_file_id, "2009463077");
+    assert_eq!(rw_scan.imported_mods[0].title, "Harmony");
+    assert_eq!(rw_scan.imported_mods[0].author, "Andreas Pardeike");
+
+    // 4. VpkCopy (L4D2) scans .vpk / .vpk.disabled and skips addonlist.txt
+    let l4d2_profile = GameProfile {
+        id: "l4d2_test".into(),
+        app_id: 550,
+        name: "Left 4 Dead 2".into(),
+        is_builtin: false,
+        install_strategy: InstallStrategy::VpkCopy,
+        mod_subpath: "left4dead2/addons".into(),
+        naming_template: "{sanitized_title}_{id}".into(),
+        install_mode: InstallMode::Copy,
+        extract_archives: false,
+        extract_gma: false,
+        generate_paradox_mod: false,
+        exe_names: vec!["left4dead2.exe".into()],
+        file_extensions: vec![".vpk".into()],
+        notes: String::new(),
+        updated_at: now_unix_secs(),
+    };
+    db.upsert_game_profile(&l4d2_profile).unwrap();
+
+    let l4d2_addons = tmp.path().join("L4D2_addons");
+    fs::create_dir_all(&l4d2_addons).unwrap();
+    fs::write(l4d2_addons.join("HD_Weapons_123456789.vpk"), b"vpkdata").unwrap();
+    fs::write(l4d2_addons.join("OldMap_987654321.vpk.disabled"), b"vpk2").unwrap();
+    fs::write(l4d2_addons.join("addonlist.txt"), b"\"AddonList\" {}").unwrap();
+    db.save_app_mapping(&AppMapping {
+        app_id: 550,
+        game_root: l4d2_addons.to_string_lossy().into_owned(),
+        mod_dir: l4d2_addons.to_string_lossy().into_owned(),
+        profile_id: "l4d2_test".into(),
+        detected_by: "manual".into(),
+        updated_at: now_unix_secs(),
+    })
+    .unwrap();
+
+    let vpk_scan = installer::scan_and_import_existing_mods_offline(&db, Some(550)).unwrap();
+    assert_eq!(vpk_scan.discovered_count, 2);
+    assert_eq!(vpk_scan.imported_count, 2);
+    let enabled_vpk = vpk_scan
+        .imported_mods
+        .iter()
+        .find(|m| m.published_file_id == "123456789")
+        .unwrap();
+    assert!(enabled_vpk.enabled);
+    let disabled_vpk = vpk_scan
+        .imported_mods
+        .iter()
+        .find(|m| m.published_file_id == "987654321")
+        .unwrap();
+    assert!(!disabled_vpk.enabled);
+}

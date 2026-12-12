@@ -45,6 +45,7 @@ import {
   resumeJob,
   retryJob,
   saveAppMapping,
+  scanInstalledMods,
   submitSteamAuthResponse,
   toggleModEnabled,
   uninstallMod,
@@ -117,6 +118,7 @@ function AppContent({
 
   const toastTimersRef = useRef<Map<string, number>>(new Map());
   const seqRef = useRef(0);
+  const startupScanCheckedRef = useRef(false);
   const startupUpdateCheckedRef = useRef(false);
   const tRef = useRef(t);
   tRef.current = t;
@@ -243,30 +245,60 @@ function AppContent({
       if (profilesRes.status === 'fulfilled') {
         setProfiles(profilesRes.value);
       }
+      const loadedMappings = mappingsRes.status === 'fulfilled' ? mappingsRes.value : [];
+      const loadedMods = modsRes.status === 'fulfilled' ? modsRes.value : [];
+
       if (mappingsRes.status === 'fulfilled') {
-        setAppMappings(mappingsRes.value);
+        setAppMappings(loadedMappings);
       }
       if (modsRes.status === 'fulfilled') {
-        setInstalledMods(modsRes.value);
-        // Silent background update check once on startup when installed mods exist
-        if (modsRes.value.length > 0 && !startupUpdateCheckedRef.current) {
-          startupUpdateCheckedRef.current = true;
-          checkModUpdates(null)
-            .then(async (results) => {
-              if (cancelled) return;
-              const totalUpdates = results.reduce((sum, r) => sum + r.updatesAvailable.length, 0);
-              const refreshed = await listInstalledMods(null);
-              if (cancelled) return;
-              setInstalledMods(refreshed);
-              if (totalUpdates > 0) {
-                notify('info', formatTemplate(tRef.current.library.updatesFound, { count: totalUpdates }));
-              }
-            })
-            .catch(() => {
-              // Fail silently on startup if offline or Steam API unavailable
-            });
-        }
+        setInstalledMods(loadedMods);
       }
+
+      // Auto-discover any pre-existing mods inside mapped game folders, then check Workshop updates
+      void (async () => {
+        let totalModsCount = loadedMods.length;
+
+        if (loadedMappings.length > 0 && !startupScanCheckedRef.current) {
+          startupScanCheckedRef.current = true;
+          try {
+            const scanRes = await scanInstalledMods(null);
+            if (cancelled) return;
+            if (scanRes.importedCount > 0) {
+              const refreshedAfterScan = await listInstalledMods(null);
+              if (cancelled) return;
+              setInstalledMods(refreshedAfterScan);
+              totalModsCount = refreshedAfterScan.length;
+              notify(
+                'success',
+                formatTemplate(tRef.current.library.scanImportedToast, {
+                  imported: scanRes.importedCount,
+                  tracked: scanRes.alreadyTrackedCount,
+                }),
+              );
+            }
+          } catch {
+            // Fail silently on startup scan if a mapped directory is temporarily offline
+          }
+        }
+
+        if (totalModsCount > 0 && !startupUpdateCheckedRef.current) {
+          startupUpdateCheckedRef.current = true;
+          try {
+            const results = await checkModUpdates(null);
+            if (cancelled) return;
+            const totalUpdates = results.reduce((sum, r) => sum + r.updatesAvailable.length, 0);
+            const refreshed = await listInstalledMods(null);
+            if (cancelled) return;
+            setInstalledMods(refreshed);
+            if (totalUpdates > 0) {
+              notify('info', formatTemplate(tRef.current.library.updatesFound, { count: totalUpdates }));
+            }
+          } catch {
+            // Fail silently on startup if offline or Steam API unavailable
+          }
+        }
+      })();
     };
 
     loadInitial().catch((err) => {
@@ -624,6 +656,15 @@ function AppContent({
     return results;
   }, []);
 
+  const handleScanInstalledMods = useCallback(async (appId: number | null = null) => {
+    const result = await scanInstalledMods(appId);
+    if (result.importedCount > 0) {
+      const latestMods = await listInstalledMods(null);
+      setInstalledMods(latestMods);
+    }
+    return result;
+  }, []);
+
   const handleUpdateMod = useCallback(
     async (mod: InstalledMod) => {
       await handleResolveAndQueue(mod.publishedFileId);
@@ -941,6 +982,8 @@ function AppContent({
                 profiles={profiles}
                 appMappings={appMappings}
                 onRefreshMods={refreshInstalledMods}
+                onScanInstalledMods={handleScanInstalledMods}
+                onOpenGamesTab={() => switchTab('games')}
                 onToggleModEnabled={handleToggleModEnabled}
                 onUninstallMod={handleUninstallMod}
                 onCheckUpdates={handleCheckUpdates}
@@ -967,6 +1010,7 @@ function AppContent({
                 onClearFocusAppId={() => setFocusGameAppId(null)}
                 onSaveMapping={handleSaveMapping}
                 onDeleteMapping={handleDeleteMapping}
+                onScanExistingMods={handleScanInstalledMods}
                 onOpenProfileEditor={(profile: GameProfile | null) => {
                   setEditingProfile(profile);
                   setProfileEditorOpen(true);

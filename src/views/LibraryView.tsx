@@ -5,6 +5,7 @@ import {
   Copy,
   Download,
   FolderOpen,
+  FolderSearch,
   Library,
   Loader2,
   Package,
@@ -30,6 +31,8 @@ export function LibraryView({
   profiles,
   appMappings,
   onRefreshMods,
+  onScanInstalledMods,
+  onOpenGamesTab,
   onToggleModEnabled,
   onUninstallMod,
   onCheckUpdates,
@@ -44,6 +47,7 @@ export function LibraryView({
   const [selectedAppId, setSelectedAppId] = useState<string>('all');
   const [searchQuery, setSearchQuery] = useState('');
   const [refreshing, setRefreshing] = useState(false);
+  const [scanningMods, setScanningMods] = useState(false);
   const [checkingUpdates, setCheckingUpdates] = useState(false);
   const [updatingAll, setUpdatingAll] = useState(false);
   const [busyModIds, setBusyModIds] = useState<Set<string>>(new Set());
@@ -130,6 +134,43 @@ export function LibraryView({
       onNotify('error', t.toasts.errorPrefix, formatErrorMessage(err));
     } finally {
       setRefreshing(false);
+    }
+  };
+
+  const handleScanMods = async () => {
+    if (scanningMods) return;
+    if (appMappings.length === 0) {
+      onNotify('warning', t.library.scanNoMappedGames);
+      onOpenGamesTab();
+      return;
+    }
+    setScanningMods(true);
+    try {
+      const appFilter = selectedAppId === 'all' ? null : Number.parseInt(selectedAppId, 10);
+      const res = await onScanInstalledMods(appFilter);
+      const warnDetail = res.warnings.length > 0 ? res.warnings.slice(0, 3).join(' · ') : undefined;
+      if (res.importedCount > 0) {
+        onNotify(
+          'success',
+          formatTemplate(t.library.scanImportedToast, {
+            imported: res.importedCount,
+            tracked: res.alreadyTrackedCount,
+          }),
+          warnDetail,
+        );
+      } else if (res.alreadyTrackedCount > 0) {
+        onNotify(
+          'info',
+          formatTemplate(t.library.scanUpToDateToast, { tracked: res.alreadyTrackedCount }),
+          warnDetail,
+        );
+      } else {
+        onNotify('info', t.library.scanEmptyDirToast, warnDetail);
+      }
+    } catch (err) {
+      onNotify('error', t.toasts.errorPrefix, formatErrorMessage(err));
+    } finally {
+      setScanningMods(false);
     }
   };
 
@@ -309,6 +350,16 @@ export function LibraryView({
           <button
             type="button"
             className="btn btn-sm"
+            onClick={handleScanMods}
+            disabled={scanningMods}
+          >
+            {scanningMods ? <Loader2 size={13} className="spin" /> : <FolderSearch size={13} />}
+            <span>{scanningMods ? t.library.scanningMods : t.library.scanMods}</span>
+          </button>
+
+          <button
+            type="button"
+            className="btn btn-sm"
             onClick={handleCheckUpdates}
             disabled={checkingUpdates || mods.length === 0}
           >
@@ -375,6 +426,30 @@ export function LibraryView({
           </div>
           <div className="empty-state-title">{t.library.emptyTitle}</div>
           <p className="empty-state-desc">{t.library.emptyDesc}</p>
+          {!searchQuery.trim() && (
+            <div style={{ marginTop: 14 }}>
+              {appMappings.length > 0 ? (
+                <button
+                  type="button"
+                  className="btn btn-sm btn-primary"
+                  onClick={handleScanMods}
+                  disabled={scanningMods}
+                >
+                  {scanningMods ? <Loader2 size={13} className="spin" /> : <FolderSearch size={13} />}
+                  <span>{scanningMods ? t.library.scanningMods : t.library.scanMods}</span>
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  onClick={onOpenGamesTab}
+                >
+                  <FolderSearch size={13} />
+                  <span>{t.library.mapGameFirstBtn}</span>
+                </button>
+              )}
+            </div>
+          )}
         </div>
       ) : (
         <div className="table-wrap">
@@ -394,6 +469,7 @@ export function LibraryView({
               {filteredMods.map((mod) => {
                 const profile = profileByAppId.get(mod.appId);
                 const isBusy = busyModIds.has(mod.id);
+                const isLocalMod = mod.publishedFileId.startsWith('local:');
                 return (
                   <tr key={mod.id} className={mod.enabled ? '' : 'row-dimmed'}>
                     <td style={{ maxWidth: 360 }}>
@@ -434,7 +510,7 @@ export function LibraryView({
                             {mod.title}
                           </div>
                           <div className="font-mono text-muted truncate" style={{ fontSize: 11 }}>
-                            #{mod.publishedFileId}
+                            {isLocalMod ? t.library.localModTag : `#${mod.publishedFileId}`}
                             {mod.author ? ` · ${mod.author}` : ''}
                           </div>
                           <div

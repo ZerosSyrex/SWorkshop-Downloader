@@ -2,8 +2,9 @@ use crate::error::AppError;
 use crate::models::{
     AppInfo, AppMapping, AppSettings, DownloadJob, DownloadStatus, EnqueueItemRequest,
     GameProfile, ImportModlistResult, ImportPresetsResult, InstalledMod, ModLibraryUpdatedEvent,
-    ModUpdateCheckResult, ResolvedWorkshopBatch, ScanCandidate, SteamCmdStatus,
-    UpdateSettingsPayload, WorkshopBrowseQuery, WorkshopBrowseResult, WorkshopItemDetails,
+    ModUpdateCheckResult, ResolvedWorkshopBatch, ScanCandidate, ScanInstalledModsResult,
+    SteamCmdStatus, UpdateSettingsPayload, WorkshopBrowseQuery, WorkshopBrowseResult,
+    WorkshopItemDetails,
 };
 use crate::{installer, paths, presets, scanner, steam_api, AppState};
 use std::collections::{HashMap, HashSet};
@@ -302,6 +303,66 @@ pub async fn uninstall_mod(
 }
 
 #[tauri::command]
+pub async fn scan_installed_mods(
+    app_handle: AppHandle,
+    state: State<'_, AppState>,
+    app_id: Option<u32>,
+) -> Result<ScanInstalledModsResult, AppError> {
+    let db = state.db.clone();
+    let mut report =
+        tokio::task::spawn_blocking(move || installer::discover_untracked_disk_mods(&db, app_id))
+            .await??;
+
+    let mut seen_ids = HashSet::new();
+    let numeric_ids: Vec<String> = report
+        .pending_imports
+        .iter()
+        .filter(|cand| cand.is_workshop_id)
+        .filter_map(|cand| {
+            if seen_ids.insert(cand.published_file_id.clone()) {
+                Some(cand.published_file_id.clone())
+            } else {
+                None
+            }
+        })
+        .collect();
+
+    let remote_items = if numeric_ids.is_empty() {
+        Vec::new()
+    } else {
+        match steam_api::fetch_published_file_details(&state.http_client, &numeric_ids).await {
+            Ok(items) => items,
+            Err(err) => {
+                report.warnings.push(format!(
+                    "Imported mods using local metadata (Steam Workshop lookup unavailable: {err})"
+                ));
+                Vec::new()
+            }
+        }
+    };
+
+    let db_commit = state.db.clone();
+    let result = tokio::task::spawn_blocking(move || {
+        installer::commit_discovered_mods(&db_commit, report, &remote_items)
+    })
+    .await??;
+
+    if !result.imported_mods.is_empty() {
+        let mut affected_apps = HashSet::new();
+        for m in &result.imported_mods {
+            if affected_apps.insert(m.app_id) {
+                let _ = app_handle.emit(
+                    "mod-library-updated",
+                    ModLibraryUpdatedEvent { app_id: m.app_id },
+                );
+            }
+        }
+    }
+
+    Ok(result)
+}
+
+#[tauri::command]
 pub async fn check_mod_updates(
     app_handle: AppHandle,
     state: State<'_, AppState>,
@@ -314,9 +375,15 @@ pub async fn check_mod_updates(
 
     let ids: Vec<String> = installed
         .iter()
+        .filter(|m| installer::is_numeric_workshop_id(&m.published_file_id))
         .map(|m| m.published_file_id.clone())
         .collect();
-    let remote_items = steam_api::fetch_published_file_details(&state.http_client, &ids).await?;
+
+    let remote_items = if ids.is_empty() {
+        Vec::new()
+    } else {
+        steam_api::fetch_published_file_details(&state.http_client, &ids).await?
+    };
     let results = installer::build_update_check_results(&state.db, app_id, &remote_items)?;
 
     if let Some(id) = app_id {
@@ -382,6 +449,11 @@ pub async fn import_modlist_json(
                     )),
                 }
             }
+        } else if !installer::is_numeric_workshop_id(pfid) {
+            warnings.push(format!(
+                "Skipped non-Workshop local mod entry '{}' ({pfid}) because it cannot be downloaded from Steam.",
+                entry.title
+            ));
         } else {
             missing_entries.push(entry);
         }

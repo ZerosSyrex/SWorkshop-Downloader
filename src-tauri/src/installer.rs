@@ -3,14 +3,19 @@ use crate::db::Database;
 use crate::error::AppError;
 use crate::gma;
 use crate::models::{
-    now_unix_secs, GameProfile, InstallMode, InstallStrategy, InstalledMod, ModUpdateCheckResult,
-    ModlistEntry, ModlistExport, WorkshopItemDetails,
+    now_unix_secs, AppMapping, GameProfile, InstallMode, InstallStrategy, InstalledMod,
+    ModUpdateCheckResult, ModlistEntry, ModlistExport, ScanInstalledModsResult,
+    WorkshopItemDetails,
 };
 use crate::paradox;
 use crate::presets;
-use std::collections::{BTreeMap, HashMap};
+use regex::Regex;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+use std::time::UNIX_EPOCH;
 use walkdir::WalkDir;
 
 struct TempExtractDir {
@@ -852,6 +857,11 @@ pub fn build_update_check_results(
         .collect())
 }
 
+pub fn is_numeric_workshop_id(id: &str) -> bool {
+    let trimmed = id.trim();
+    (5..=15).contains(&trimmed.len()) && trimmed.bytes().all(|b| b.is_ascii_digit())
+}
+
 pub fn export_modlist_json(db: &Database, app_id: u32) -> Result<String, AppError> {
     let mods = db.list_installed_mods(Some(app_id))?;
     let export = ModlistExport {
@@ -860,6 +870,7 @@ pub fn export_modlist_json(db: &Database, app_id: u32) -> Result<String, AppErro
         exported_at: now_unix_secs(),
         mods: mods
             .into_iter()
+            .filter(|m| !m.published_file_id.starts_with("local:"))
             .map(|m| ModlistEntry {
                 published_file_id: m.published_file_id,
                 title: m.title,
@@ -880,4 +891,1077 @@ pub fn parse_modlist_json(json_str: &str) -> Result<ModlistExport, AppError> {
     }
     parsed.mods.retain(|m| !m.published_file_id.trim().is_empty());
     Ok(parsed)
+}
+
+// --- Existing Installed Mods Disk Scanner & Importer ---
+
+#[derive(Debug, Clone)]
+pub struct DiscoveredDiskMod {
+    pub app_id: u32,
+    pub published_file_id: String,
+    pub is_workshop_id: bool,
+    pub title: String,
+    pub title_from_manifest: bool,
+    pub author: String,
+    pub install_path: PathBuf,
+    pub install_mode: InstallMode,
+    pub enabled: bool,
+    pub size_bytes: u64,
+    pub local_time_updated: i64,
+    pub descriptor_path: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone)]
+pub struct DiskScanReport {
+    pub scanned_games: usize,
+    pub discovered_count: usize,
+    pub already_tracked_count: usize,
+    pub pending_imports: Vec<DiscoveredDiskMod>,
+    pub warnings: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+struct ParadoxModMeta {
+    descriptor_path: PathBuf,
+    enabled: bool,
+    name: Option<String>,
+    remote_file_id: Option<String>,
+    target_folder_lower: Option<String>,
+}
+
+pub fn discover_untracked_disk_mods(
+    db: &Database,
+    app_id_filter: Option<u32>,
+) -> Result<DiskScanReport, AppError> {
+    let mappings: Vec<AppMapping> = if let Some(app_id) = app_id_filter {
+        match db.get_app_mapping(app_id)? {
+            Some(m) => vec![m],
+            None => Vec::new(),
+        }
+    } else {
+        db.list_app_mappings()?
+    };
+
+    let mut report = DiskScanReport {
+        scanned_games: 0,
+        discovered_count: 0,
+        already_tracked_count: 0,
+        pending_imports: Vec::new(),
+        warnings: Vec::new(),
+    };
+
+    for mapping in mappings {
+        let mod_dir = PathBuf::from(mapping.mod_dir.trim());
+        if mapping.mod_dir.trim().is_empty() || !mod_dir.is_dir() {
+            report.warnings.push(format!(
+                "Mod directory for AppID {} does not exist on disk: '{}'",
+                mapping.app_id,
+                mod_dir.display()
+            ));
+            continue;
+        }
+
+        report.scanned_games += 1;
+
+        let profile = db
+            .get_game_profile(&mapping.profile_id)?
+            .or(db.find_game_profile_by_app_id(mapping.app_id)?);
+        let strategy = profile
+            .as_ref()
+            .map(|p| p.install_strategy)
+            .unwrap_or(InstallStrategy::ExtractFolder);
+        let allowed_exts: Vec<String> = profile
+            .as_ref()
+            .map(|p| {
+                p.file_extensions
+                    .iter()
+                    .map(|e| e.trim().trim_start_matches('.').to_ascii_lowercase())
+                    .filter(|e| !e.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let existing_mods = db.list_installed_mods(Some(mapping.app_id))?;
+        let mut tracked_paths: HashSet<String> = HashSet::new();
+        let mut active_tracked_ids: HashSet<String> = HashSet::new();
+        let mut all_used_ids: HashSet<String> = HashSet::new();
+
+        for m in &existing_mods {
+            tracked_paths.insert(normalize_compare_path(&m.install_path));
+            if let Some(desc) = &m.descriptor_path {
+                tracked_paths.insert(normalize_compare_path(desc));
+            }
+            all_used_ids.insert(m.published_file_id.clone());
+            // Keep active protection for IDs whose installed payload still exists on disk
+            // (checking both enabled and .disabled path variants).
+            if path_or_disabled_exists(Path::new(&m.install_path)) {
+                active_tracked_ids.insert(m.published_file_id.clone());
+            }
+        }
+
+        // Pre-scan Paradox top-level *.mod / *.mod.disabled files so we pair them with folders
+        // instead of treating descriptor files as standalone mods.
+        let is_paradox = strategy == InstallStrategy::ParadoxMod
+            || profile
+                .as_ref()
+                .is_some_and(|p| p.generate_paradox_mod);
+        let paradox_index = if is_paradox {
+            index_paradox_descriptors(&mod_dir)
+        } else {
+            HashMap::new()
+        };
+
+        let read_dir = match fs::read_dir(&mod_dir) {
+            Ok(rd) => rd,
+            Err(err) => {
+                report.warnings.push(format!(
+                    "Unable to read mod directory '{}': {err}",
+                    mod_dir.display()
+                ));
+                continue;
+            }
+        };
+
+        let mut entries: Vec<PathBuf> = Vec::new();
+        for item in read_dir.flatten() {
+            entries.push(item.path());
+        }
+        entries.sort();
+
+        for entry_path in entries {
+            let Some(raw_name_os) = entry_path.file_name() else {
+                continue;
+            };
+            let raw_name = raw_name_os.to_string_lossy().into_owned();
+            if is_ignored_os_entry(&raw_name) {
+                continue;
+            }
+
+            let is_junction = junction::exists(&entry_path).unwrap_or(false);
+            let is_dir = is_junction || entry_path.is_dir();
+            let is_file = !is_dir && entry_path.is_file();
+            if !is_dir && !is_file {
+                continue;
+            }
+
+            let (enabled_name, enabled_from_name) = strip_disabled_suffix(&raw_name);
+            let lower_enabled_name = enabled_name.to_ascii_lowercase();
+
+            // Skip Paradox descriptor files at top level; they are paired with their folder.
+            if is_file && is_paradox && lower_enabled_name.ends_with(".mod") {
+                continue;
+            }
+
+            if !matches_strategy_entry(strategy, &allowed_exts, is_dir, &lower_enabled_name) {
+                continue;
+            }
+
+            report.discovered_count += 1;
+
+            let norm_path = normalize_compare_path(&entry_path.to_string_lossy());
+            if tracked_paths.contains(&norm_path) {
+                report.already_tracked_count += 1;
+                continue;
+            }
+
+            let paired_paradox = if is_dir && is_paradox {
+                paradox_index.get(&lower_enabled_name)
+            } else {
+                None
+            };
+
+            let extracted = if is_dir {
+                extract_dir_mod_metadata(&entry_path, enabled_name, paired_paradox)
+            } else {
+                extract_file_mod_metadata(enabled_name)
+            };
+
+            let (published_file_id, is_workshop_id) = match extracted.workshop_id {
+                Some(wid) => {
+                    if active_tracked_ids.contains(&wid) {
+                        report.already_tracked_count += 1;
+                        report.warnings.push(format!(
+                            "Skipped '{}' (Workshop ID {wid} is already tracked in Library)",
+                            raw_name
+                        ));
+                        continue;
+                    }
+                    active_tracked_ids.insert(wid.clone());
+                    all_used_ids.insert(wid.clone());
+                    (wid, true)
+                }
+                None => {
+                    let local_id = make_local_synthetic_id(enabled_name, &mut all_used_ids);
+                    (local_id, false)
+                }
+            };
+
+            let enabled = paired_paradox
+                .map(|p| p.enabled)
+                .unwrap_or(enabled_from_name);
+            let descriptor_path = paired_paradox.map(|p| p.descriptor_path.clone());
+            let install_mode = if is_junction {
+                InstallMode::Junction
+            } else {
+                InstallMode::Copy
+            };
+            let size_bytes = compute_path_size_bytes(&entry_path);
+            let local_time_updated = compute_disk_mtime_secs(&entry_path);
+
+            report.pending_imports.push(DiscoveredDiskMod {
+                app_id: mapping.app_id,
+                published_file_id,
+                is_workshop_id,
+                title: extracted.title,
+                title_from_manifest: extracted.title_from_manifest,
+                author: extracted.author,
+                install_path: entry_path,
+                install_mode,
+                enabled,
+                size_bytes,
+                local_time_updated,
+                descriptor_path,
+            });
+        }
+    }
+
+    Ok(report)
+}
+
+pub fn commit_discovered_mods(
+    db: &Database,
+    report: DiskScanReport,
+    remote_items: &[WorkshopItemDetails],
+) -> Result<ScanInstalledModsResult, AppError> {
+    let remote_map: HashMap<&str, &WorkshopItemDetails> = remote_items
+        .iter()
+        .map(|item| (item.published_file_id.as_str(), item))
+        .collect();
+
+    let now = now_unix_secs();
+    let mut imported_mods = Vec::with_capacity(report.pending_imports.len());
+    let mut warnings = report.warnings;
+
+    for cand in report.pending_imports {
+        let remote = if cand.is_workshop_id {
+            remote_map.get(cand.published_file_id.as_str()).copied()
+        } else {
+            None
+        };
+
+        let remote_matches_app =
+            remote.is_some_and(|r| r.app_id == 0 || r.app_id == cand.app_id);
+        let remote_valid = if remote_matches_app { remote } else { None };
+
+        let title = match remote_valid {
+            Some(r) if !r.title.trim().is_empty() && !cand.title_from_manifest => {
+                r.title.trim().to_string()
+            }
+            Some(r) if !r.title.trim().is_empty() && cand.title.starts_with("Workshop #") => {
+                r.title.trim().to_string()
+            }
+            _ => cand.title.clone(),
+        };
+
+        let author = if !cand.author.trim().is_empty() {
+            cand.author.clone()
+        } else {
+            remote_valid
+                .map(|r| r.author.trim().to_string())
+                .unwrap_or_default()
+        };
+
+        let preview_url = remote_valid
+            .map(|r| r.preview_url.trim().to_string())
+            .unwrap_or_default();
+
+        let dependencies = remote_valid
+            .map(|r| r.children.clone())
+            .unwrap_or_default();
+
+        let local_time_updated = cand.local_time_updated;
+        let remote_time_updated = remote_valid.map(|r| r.time_updated).unwrap_or(0);
+        let update_available =
+            cand.is_workshop_id && remote_time_updated > local_time_updated && local_time_updated > 0;
+
+        let installed = InstalledMod {
+            id: uuid::Uuid::new_v4().to_string(),
+            published_file_id: cand.published_file_id.clone(),
+            app_id: cand.app_id,
+            title,
+            author,
+            preview_url,
+            installed_version: local_time_updated,
+            local_time_updated,
+            remote_time_updated,
+            update_available,
+            install_path: cand.install_path.to_string_lossy().into_owned(),
+            install_mode: cand.install_mode,
+            enabled: cand.enabled,
+            size_bytes: cand.size_bytes,
+            dependencies,
+            descriptor_path: cand
+                .descriptor_path
+                .map(|p| p.to_string_lossy().into_owned()),
+            installed_at: now,
+        };
+
+        match db.upsert_installed_mod(&installed) {
+            Ok(saved) => imported_mods.push(saved),
+            Err(err) => warnings.push(format!(
+                "Failed to import '{}' ({}): {err}",
+                installed.title, installed.published_file_id
+            )),
+        }
+    }
+
+    Ok(ScanInstalledModsResult {
+        scanned_games: report.scanned_games,
+        discovered_count: report.discovered_count,
+        imported_count: imported_mods.len(),
+        already_tracked_count: report.already_tracked_count,
+        imported_mods,
+        warnings,
+    })
+}
+
+pub fn scan_and_import_existing_mods_offline(
+    db: &Database,
+    app_id_filter: Option<u32>,
+) -> Result<ScanInstalledModsResult, AppError> {
+    let report = discover_untracked_disk_mods(db, app_id_filter)?;
+    commit_discovered_mods(db, report, &[])
+}
+
+// --- Existing Mod Metadata Parsing Helpers ---
+
+#[derive(Debug, Clone)]
+struct ExtractedModMeta {
+    workshop_id: Option<String>,
+    title: String,
+    title_from_manifest: bool,
+    author: String,
+}
+
+fn normalize_compare_path(raw: &str) -> String {
+    let normalized = raw.trim().replace('/', "\\");
+    let trimmed = normalized.trim_end_matches('\\');
+    let lower = trimmed.to_ascii_lowercase();
+    lower
+        .strip_suffix(".disabled")
+        .unwrap_or(&lower)
+        .to_string()
+}
+
+fn path_or_disabled_exists(path: &Path) -> bool {
+    if fs::symlink_metadata(path).is_ok() {
+        return true;
+    }
+    let raw = path.to_string_lossy();
+    let alt = if let Some(stripped) = raw.strip_suffix(".disabled") {
+        PathBuf::from(stripped)
+    } else {
+        PathBuf::from(format!("{raw}.disabled"))
+    };
+    fs::symlink_metadata(&alt).is_ok()
+}
+
+fn is_ignored_os_entry(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.is_empty()
+        || lower.starts_with('.')
+        || lower == "desktop.ini"
+        || lower == "thumbs.db"
+        || lower == "__macosx"
+}
+
+fn strip_disabled_suffix(name: &str) -> (&str, bool) {
+    if name.len() > 9 && name[name.len() - 9..].eq_ignore_ascii_case(".disabled") {
+        (&name[..name.len() - 9], false)
+    } else {
+        (name, true)
+    }
+}
+
+fn matches_strategy_entry(
+    strategy: InstallStrategy,
+    allowed_exts: &[String],
+    is_dir: bool,
+    lower_enabled_name: &str,
+) -> bool {
+    match strategy {
+        InstallStrategy::VpkCopy => !is_dir && lower_enabled_name.ends_with(".vpk"),
+        InstallStrategy::SingleFile => {
+            if is_dir {
+                return false;
+            }
+            if !allowed_exts.is_empty() {
+                return has_allowed_ext(lower_enabled_name, allowed_exts);
+            }
+            const JUNK_EXTS: &[&str] = &[
+                ".txt", ".log", ".json", ".xml", ".ini", ".cfg", ".bak", ".tmp", ".md", ".mod",
+            ];
+            !JUNK_EXTS.iter().any(|ext| lower_enabled_name.ends_with(ext))
+        }
+        InstallStrategy::ExtractFolder
+        | InstallStrategy::GmaExtract
+        | InstallStrategy::ParadoxMod
+        | InstallStrategy::ArmaAtMod => {
+            if is_dir {
+                true
+            } else if !allowed_exts.is_empty() {
+                has_allowed_ext(lower_enabled_name, allowed_exts)
+            } else {
+                false
+            }
+        }
+    }
+}
+
+fn has_allowed_ext(lower_name: &str, allowed_exts: &[String]) -> bool {
+    let Some(dot) = lower_name.rfind('.') else {
+        return false;
+    };
+    let ext = &lower_name[dot + 1..];
+    allowed_exts.iter().any(|allowed| allowed == ext)
+}
+
+fn read_text_prefix(path: &Path, max_bytes: usize) -> Option<String> {
+    let mut file = fs::File::open(path).ok()?;
+    let mut buf = vec![0u8; max_bytes];
+    let n = file.read(&mut buf).ok()?;
+    buf.truncate(n);
+    let text = String::from_utf8_lossy(&buf).into_owned();
+    Some(text.trim_start_matches('\u{FEFF}').to_string())
+}
+
+fn unescape_xml_entities(raw: &str) -> String {
+    raw.replace("&amp;", "&")
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'")
+        .replace("&#39;", "'")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+}
+
+fn index_paradox_descriptors(mod_dir: &Path) -> HashMap<String, ParadoxModMeta> {
+    let mut index = HashMap::new();
+    let Ok(rd) = fs::read_dir(mod_dir) else {
+        return index;
+    };
+    for entry in rd.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let (enabled_name, enabled) = strip_disabled_suffix(&name);
+        if !enabled_name.to_ascii_lowercase().ends_with(".mod") {
+            continue;
+        }
+        if let Some(meta) = parse_paradox_mod_file(&path, enabled) {
+            let key = meta.target_folder_lower.clone().unwrap_or_else(|| {
+                enabled_name[..enabled_name.len() - 4].to_ascii_lowercase()
+            });
+            index.entry(key).or_insert(meta);
+        }
+    }
+    index
+}
+
+fn parse_paradox_mod_file(path: &Path, enabled: bool) -> Option<ParadoxModMeta> {
+    let text = read_text_prefix(path, 16 * 1024)?;
+    let mut name = None;
+    let mut remote_file_id = None;
+    let mut target_folder_lower = None;
+
+    for raw_line in text.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let Some((k, v)) = line.split_once('=') else {
+            continue;
+        };
+        let key = k.trim();
+        let val = v.trim().trim_matches('"').trim();
+        if val.is_empty() {
+            continue;
+        }
+        if key.eq_ignore_ascii_case("name") {
+            name = Some(val.to_string());
+        } else if key.eq_ignore_ascii_case("remote_file_id") && is_numeric_workshop_id(val) {
+            remote_file_id = Some(val.to_string());
+        } else if key.eq_ignore_ascii_case("path") {
+            let clean = val.replace('\\', "/");
+            if let Some(last) = clean.trim_end_matches('/').rsplit('/').next() {
+                if !last.is_empty() {
+                    target_folder_lower = Some(last.to_ascii_lowercase());
+                }
+            }
+        }
+    }
+
+    Some(ParadoxModMeta {
+        descriptor_path: path.to_path_buf(),
+        enabled,
+        name,
+        remote_file_id,
+        target_folder_lower,
+    })
+}
+
+fn barotrauma_tag_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"(?is)<contentpackage\b([^>]*)>").expect("valid barotrauma contentpackage regex")
+    })
+}
+
+fn barotrauma_id_attr_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r#"(?i)\bsteamworkshopid\s*=\s*["']\s*(\d{5,15})\s*["']"#)
+            .expect("valid steamworkshopid regex")
+    })
+}
+
+fn barotrauma_name_attr_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r#"(?i)\bname\s*=\s*(?:"([^"]+)"|'([^']+)')"#).expect("valid name attr regex")
+    })
+}
+
+fn parse_barotrauma_filelist_xml(dir: &Path) -> Option<(Option<String>, Option<String>)> {
+    let path = dir.join("filelist.xml");
+    if !path.is_file() {
+        return None;
+    }
+    let text = read_text_prefix(&path, 16 * 1024)?;
+    let tag_attrs = barotrauma_tag_regex()
+        .captures(&text)
+        .and_then(|c| c.get(1))
+        .map(|m| m.as_str())?;
+
+    let workshop_id = barotrauma_id_attr_regex()
+        .captures(tag_attrs)
+        .and_then(|c| c.get(1))
+        .map(|m| m.as_str().to_string());
+
+    let name = barotrauma_name_attr_regex()
+        .captures(tag_attrs)
+        .and_then(|c| c.get(1).or_else(|| c.get(2)))
+        .map(|m| unescape_xml_entities(m.as_str().trim()))
+        .filter(|s| !s.is_empty());
+
+    if workshop_id.is_none() && name.is_none() {
+        None
+    } else {
+        Some((workshop_id, name))
+    }
+}
+
+fn xml_tag_regex(tag: &str) -> Regex {
+    Regex::new(&format!(r"(?is)<{tag}\b[^>]*>([^<]+)</{tag}>")).expect("valid xml tag regex")
+}
+
+fn parse_rimworld_about(dir: &Path) -> Option<(Option<String>, Option<String>, Option<String>)> {
+    let about_dir = dir.join("About");
+    if !about_dir.is_dir() {
+        return None;
+    }
+
+    let mut workshop_id = None;
+    let id_file = about_dir.join("PublishedFileId.txt");
+    if id_file.is_file() {
+        if let Some(txt) = read_text_prefix(&id_file, 128) {
+            let trimmed = txt.trim();
+            if is_numeric_workshop_id(trimmed) {
+                workshop_id = Some(trimmed.to_string());
+            }
+        }
+    }
+
+    let mut name = None;
+    let mut author = None;
+    let about_xml = about_dir.join("About.xml");
+    if about_xml.is_file() {
+        if let Some(txt) = read_text_prefix(&about_xml, 32 * 1024) {
+            name = xml_tag_regex("name")
+                .captures(&txt)
+                .and_then(|c| c.get(1))
+                .map(|m| unescape_xml_entities(m.as_str().trim()))
+                .filter(|s| !s.is_empty());
+            author = xml_tag_regex("author")
+                .captures(&txt)
+                .and_then(|c| c.get(1))
+                .map(|m| unescape_xml_entities(m.as_str().trim()))
+                .filter(|s| !s.is_empty());
+        }
+    }
+
+    if workshop_id.is_none() && name.is_none() && author.is_none() {
+        None
+    } else {
+        Some((workshop_id, name, author))
+    }
+}
+
+fn arma_id_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"(?i)\bpublishedid\s*=\s*(\d{5,15})\s*;").expect("valid arma publishedid regex")
+    })
+}
+
+fn arma_name_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r#"(?i)\bname\s*=\s*"([^"]+)"\s*;"#).expect("valid arma name regex")
+    })
+}
+
+fn parse_arma_meta(dir: &Path) -> Option<(Option<String>, Option<String>)> {
+    let mut workshop_id = None;
+    let mut name = None;
+    for filename in ["meta.cpp", "mod.cpp"] {
+        let p = dir.join(filename);
+        if !p.is_file() {
+            continue;
+        }
+        let Some(txt) = read_text_prefix(&p, 16 * 1024) else {
+            continue;
+        };
+        if workshop_id.is_none() {
+            workshop_id = arma_id_regex()
+                .captures(&txt)
+                .and_then(|c| c.get(1))
+                .map(|m| m.as_str().to_string());
+        }
+        if name.is_none() {
+            name = arma_name_regex()
+                .captures(&txt)
+                .and_then(|c| c.get(1))
+                .map(|m| m.as_str().trim().to_string())
+                .filter(|s| !s.is_empty());
+        }
+    }
+    if workshop_id.is_none() && name.is_none() {
+        None
+    } else {
+        Some((workshop_id, name))
+    }
+}
+
+fn parse_zomboid_meta(dir: &Path) -> Option<(Option<String>, Option<String>)> {
+    let mut workshop_id = None;
+    let mut name = None;
+
+    let workshop_txt = dir.join("workshop.txt");
+    if workshop_txt.is_file() {
+        if let Some(txt) = read_text_prefix(&workshop_txt, 16 * 1024) {
+            for line in txt.lines() {
+                if let Some((k, v)) = line.split_once('=') {
+                    let key = k.trim();
+                    let val = v.trim();
+                    if key.eq_ignore_ascii_case("id") && is_numeric_workshop_id(val) {
+                        workshop_id = Some(val.to_string());
+                    } else if key.eq_ignore_ascii_case("title") && !val.is_empty() {
+                        name = Some(val.to_string());
+                    }
+                }
+            }
+        }
+    }
+
+    let mod_info = dir.join("mod.info");
+    if mod_info.is_file() && name.is_none() {
+        if let Some(txt) = read_text_prefix(&mod_info, 16 * 1024) {
+            for line in txt.lines() {
+                if let Some((k, v)) = line.split_once('=') {
+                    if k.trim().eq_ignore_ascii_case("name") && !v.trim().is_empty() {
+                        name = Some(v.trim().to_string());
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    if workshop_id.is_none() && name.is_none() {
+        None
+    } else {
+        Some((workshop_id, name))
+    }
+}
+
+fn parse_json_manifest(dir: &Path) -> Option<(Option<String>, Option<String>, Option<String>)> {
+    for filename in ["addon.json", "manifest.json", "mod.json", "info.json"] {
+        let path = dir.join(filename);
+        if !path.is_file() {
+            continue;
+        }
+        let Some(txt) = read_text_prefix(&path, 64 * 1024) else {
+            continue;
+        };
+        let Ok(val) = serde_json::from_str::<serde_json::Value>(&txt) else {
+            continue;
+        };
+        let Some(obj) = val.as_object() else {
+            continue;
+        };
+
+        let title = obj
+            .get("title")
+            .or_else(|| obj.get("name"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+
+        let author = obj
+            .get("author")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+
+        let workshop_id = [
+            "publishedFileId",
+            "published_file_id",
+            "steamWorkshopId",
+            "steam_workshop_id",
+            "workshopId",
+            "workshop_id",
+        ]
+        .iter()
+        .find_map(|key| {
+            let v = obj.get(*key)?;
+            let raw = match v {
+                serde_json::Value::String(s) => s.trim().to_string(),
+                serde_json::Value::Number(n) => n.to_string(),
+                _ => return None,
+            };
+            is_numeric_workshop_id(&raw).then_some(raw)
+        });
+
+        if workshop_id.is_some() || title.is_some() || author.is_some() {
+            return Some((workshop_id, title, author));
+        }
+    }
+    None
+}
+
+fn parse_generic_id_file(dir: &Path) -> Option<String> {
+    for filename in [
+        "publishedfileid.txt",
+        "workshop_id.txt",
+        "steam_workshop_id.txt",
+        "steamworkshopid.txt",
+    ] {
+        let p = dir.join(filename);
+        if p.is_file() {
+            if let Some(txt) = read_text_prefix(&p, 128) {
+                let trimmed = txt.trim();
+                if is_numeric_workshop_id(trimmed) {
+                    return Some(trimmed.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+fn filename_id_token_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"(?:^|[\s_\-\(\[\.#])(\d{7,15})(?:$|[\s_\-\)\]\.])")
+            .expect("valid filename workshop id regex")
+    })
+}
+
+fn parse_name_heuristics(clean_stem: &str) -> (Option<String>, String) {
+    let trimmed = clean_stem.trim().trim_start_matches('@').trim();
+    if (7..=15).contains(&trimmed.len()) && trimmed.bytes().all(|b| b.is_ascii_digit()) {
+        return (Some(trimmed.to_string()), format!("Workshop #{trimmed}"));
+    }
+
+    let mut matched_id: Option<String> = None;
+    for cap in filename_id_token_regex().captures_iter(trimmed) {
+        if let Some(m) = cap.get(1) {
+            matched_id = Some(m.as_str().to_string());
+        }
+    }
+
+    let mut readable = trimmed.to_string();
+    if let Some(id) = &matched_id {
+        if let Some(rest) = readable.strip_prefix("workshop-") {
+            readable = rest.to_string();
+        } else if let Some(rest) = readable.strip_prefix("workshop_") {
+            readable = rest.to_string();
+        }
+        readable = readable.replace(id, " ");
+    }
+
+    let cleaned_title: String = readable
+        .chars()
+        .map(|c| match c {
+            '_' | '(' | ')' | '[' | ']' => ' ',
+            other => other,
+        })
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .trim_matches(|c: char| matches!(c, '-' | '.' | '_' | ' '))
+        .to_string();
+
+    let final_title = if !cleaned_title.is_empty() {
+        cleaned_title
+    } else if let Some(id) = &matched_id {
+        format!("Workshop #{id}")
+    } else {
+        trimmed.to_string()
+    };
+
+    (matched_id, final_title)
+}
+
+fn extract_dir_mod_metadata(
+    dir: &Path,
+    enabled_folder_name: &str,
+    paired_paradox: Option<&ParadoxModMeta>,
+) -> ExtractedModMeta {
+    let mut workshop_id: Option<String> = None;
+    let mut title: Option<String> = None;
+    let mut author: Option<String> = None;
+
+    // 1. Barotrauma filelist.xml
+    if let Some((wid, name)) = parse_barotrauma_filelist_xml(dir) {
+        if wid.is_some() {
+            workshop_id = wid;
+        }
+        if name.is_some() {
+            title = name;
+        }
+    }
+
+    // 2. Paradox descriptor (.mod paired outside or descriptor.mod inside)
+    if let Some(pmeta) = paired_paradox {
+        if workshop_id.is_none() {
+            workshop_id = pmeta.remote_file_id.clone();
+        }
+        if title.is_none() {
+            title = pmeta.name.clone();
+        }
+    }
+    let inner_desc = dir.join("descriptor.mod");
+    if (workshop_id.is_none() || title.is_none()) && inner_desc.is_file() {
+        if let Some(pmeta) = parse_paradox_mod_file(&inner_desc, true) {
+            if workshop_id.is_none() {
+                workshop_id = pmeta.remote_file_id;
+            }
+            if title.is_none() {
+                title = pmeta.name;
+            }
+        }
+    }
+
+    // 3. RimWorld About/PublishedFileId.txt & About/About.xml
+    if workshop_id.is_none() || title.is_none() || author.is_none() {
+        if let Some((wid, name, auth)) = parse_rimworld_about(dir) {
+            if workshop_id.is_none() {
+                workshop_id = wid;
+            }
+            if title.is_none() {
+                title = name;
+            }
+            if author.is_none() {
+                author = auth;
+            }
+        }
+    }
+
+    // 4. Arma 3 meta.cpp / mod.cpp
+    if workshop_id.is_none() || title.is_none() {
+        if let Some((wid, name)) = parse_arma_meta(dir) {
+            if workshop_id.is_none() {
+                workshop_id = wid;
+            }
+            if title.is_none() {
+                title = name;
+            }
+        }
+    }
+
+    // 5. Project Zomboid workshop.txt / mod.info
+    if workshop_id.is_none() || title.is_none() {
+        if let Some((wid, name)) = parse_zomboid_meta(dir) {
+            if workshop_id.is_none() {
+                workshop_id = wid;
+            }
+            if title.is_none() {
+                title = name;
+            }
+        }
+    }
+
+    // 6. Generic JSON manifests (GMod addon.json, manifest.json, mod.json, info.json)
+    if workshop_id.is_none() || title.is_none() || author.is_none() {
+        if let Some((wid, name, auth)) = parse_json_manifest(dir) {
+            if workshop_id.is_none() {
+                workshop_id = wid;
+            }
+            if title.is_none() {
+                title = name;
+            }
+            if author.is_none() {
+                author = auth;
+            }
+        }
+    }
+
+    // 7. Generic Workshop ID text file
+    if workshop_id.is_none() {
+        workshop_id = parse_generic_id_file(dir);
+    }
+
+    // 8. Folder name heuristics
+    let (name_wid, fallback_title) = parse_name_heuristics(enabled_folder_name);
+    if workshop_id.is_none() {
+        workshop_id = name_wid;
+    }
+
+    let (final_title, title_from_manifest) = match title {
+        Some(t) => (t, true),
+        None => (fallback_title, false),
+    };
+
+    ExtractedModMeta {
+        workshop_id,
+        title: final_title,
+        title_from_manifest,
+        author: author.unwrap_or_default(),
+    }
+}
+
+fn extract_file_mod_metadata(enabled_file_name: &str) -> ExtractedModMeta {
+    let stem = Path::new(enabled_file_name)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or(enabled_file_name);
+    let (workshop_id, title) = parse_name_heuristics(stem);
+    ExtractedModMeta {
+        workshop_id,
+        title,
+        title_from_manifest: false,
+        author: String::new(),
+    }
+}
+
+fn make_local_synthetic_id(raw_name: &str, used_ids: &mut HashSet<String>) -> String {
+    let mut slug = String::new();
+    let mut last_dash = false;
+    for ch in raw_name.trim().chars() {
+        if ch.is_ascii_alphanumeric() {
+            slug.push(ch.to_ascii_lowercase());
+            last_dash = false;
+        } else if !last_dash && !slug.is_empty() {
+            slug.push('_');
+            last_dash = true;
+        }
+    }
+    let slug = slug.trim_matches('_');
+    let base = if slug.is_empty() {
+        "local:mod".to_string()
+    } else {
+        let truncated: String = slug.chars().take(64).collect();
+        format!("local:{truncated}")
+    };
+
+    if used_ids.insert(base.clone()) {
+        return base;
+    }
+    let mut n = 2usize;
+    loop {
+        let candidate = format!("{base}_{n}");
+        if used_ids.insert(candidate.clone()) {
+            return candidate;
+        }
+        n += 1;
+    }
+}
+
+fn system_time_to_unix_secs(st: std::time::SystemTime) -> i64 {
+    st.duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs().min(i64::MAX as u64) as i64)
+        .unwrap_or(0)
+}
+
+fn compute_disk_mtime_secs(path: &Path) -> i64 {
+    let now = now_unix_secs();
+    let mut latest = fs::metadata(path)
+        .ok()
+        .and_then(|m| m.modified().ok())
+        .map(system_time_to_unix_secs)
+        .unwrap_or(0);
+
+    if path.is_dir() {
+        if let Ok(rd) = fs::read_dir(path) {
+            for entry in rd.flatten().take(64) {
+                if let Ok(meta) = entry.metadata() {
+                    if let Ok(modified) = meta.modified() {
+                        latest = latest.max(system_time_to_unix_secs(modified));
+                    }
+                }
+            }
+        }
+    }
+
+    latest.min(now)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_name_heuristics_handles_common_workshop_folder_patterns() {
+        assert_eq!(
+            parse_name_heuristics("2776270649"),
+            (Some("2776270649".into()), "Workshop #2776270649".into())
+        );
+        assert_eq!(
+            parse_name_heuristics("Neurotrauma_2776270649"),
+            (Some("2776270649".into()), "Neurotrauma".into())
+        );
+        assert_eq!(
+            parse_name_heuristics("workshop-3123456789"),
+            (Some("3123456789".into()), "Workshop #3123456789".into())
+        );
+        assert_eq!(
+            parse_name_heuristics("BaroTraumatic (2518816103)"),
+            (Some("2518816103".into()), "BaroTraumatic".into())
+        );
+        // Short 4-digit years/versions should NOT be mistaken for Steam Workshop IDs
+        assert_eq!(
+            parse_name_heuristics("My_Custom_Sub_2025"),
+            (None, "My Custom Sub 2025".into())
+        );
+    }
+
+    #[test]
+    fn parse_barotrauma_filelist_extracts_id_and_unescaped_name() {
+        let tmp = tempfile::tempdir().unwrap();
+        fs::write(
+            tmp.path().join("filelist.xml"),
+            "\u{FEFF}<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<contentpackage name=\"Lua &amp; CsForBarotrauma\" modversion=\"1.0\" steamworkshopid=\"2559634234\">\n</contentpackage>",
+        )
+        .unwrap();
+
+        let parsed = parse_barotrauma_filelist_xml(tmp.path()).unwrap();
+        assert_eq!(parsed.0.as_deref(), Some("2559634234"));
+        assert_eq!(parsed.1.as_deref(), Some("Lua & CsForBarotrauma"));
+    }
 }
